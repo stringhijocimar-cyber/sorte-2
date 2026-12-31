@@ -90,18 +90,24 @@ function faltamComplementos(r){
 
 function converter(bruto, modalidade, origem = "caixa") {
   const cfg = MODALIDADES[modalidade];
-  const dezenas = (bruto.listaDezenas || [])
-    .map((x) => parseInt(String(x), 10))
-    .filter(Number.isFinite);
-  if (dezenas.length !== cfg.k)
-    throw new Error(`${dezenas.length} dezenas, esperava ${cfg.k}`);
-  const concurso = parseInt(bruto.numero, 10);
-  if (!Number.isFinite(concurso)) throw new Error("sem número de concurso");
+  if (!cfg || !bruto || !Array.isArray(bruto.listaDezenas))
+    throw new Error("resultado sem modalidade ou dezenas válidas");
+  if (bruto.listaDezenas.length !== cfg.k)
+    throw new Error(`${bruto.listaDezenas.length} dezenas, esperava ${cfg.k}`);
+  // Não aceitar parseInt("1x") ou dezenas repetidas/fora do volante.
+  if (bruto.listaDezenas.some(x => !/^\d{1,2}$/.test(String(x))))
+    throw new Error("dezena inválida");
+  const { dezenas } = L.validateTicket(modalidade,
+    { dezenas: bruto.listaDezenas.map(Number) }, { resultado: true });
+  if (!/^\d+$/.test(String(bruto.numero)) ||
+      !Number.isSafeInteger(Number(bruto.numero)) || Number(bruto.numero) < 1)
+    throw new Error("sem número de concurso válido");
+  const concurso = Number(bruto.numero);
 
   const r = {
     concurso,
-    data: dataBr(bruto.dataApuracao),
-    dezenas: dezenas.sort((a, b) => a - b),
+    data: L.isoDate(bruto.dataApuracao),
+    dezenas,
     modalidade,
     origem,
   };
@@ -187,32 +193,50 @@ function daFormaDoEspelho(j) {
   };
 }
 
-const FONTES_ULTIMO = [
-  {
-    nome: "caixa",
-    buscar: async (slug) => buscar(slug, null),
-  },
-  {
-    nome: "espelho",
-    buscar: async (slug) => {
-      const r = await fetch(`${ESPELHO}/${slug}/latest`, {
-        headers: { Accept: "application/json", "User-Agent": "lotolab-atualizador" },
+// O endereço Guidi já é utilizado pelo aplicativo (index.html).
+const GUIDI = "https://api.guidi.dev.br/loteria";
+async function buscarEspelho(base, slug, ultimo, concurso) {
+  const r = await fetch(`${base}/${slug}/${concurso ?? ultimo}`, {
+    headers: { Accept: "application/json", "User-Agent": "lotolab-atualizador" },
     signal: AbortSignal.timeout(12000),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return daFormaDoEspelho(await r.json());
-    },
-  },
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return daFormaDoEspelho(await r.json());
+}
+const FONTES = [
+  { nome: "caixa", origem: "caixa", buscar },
+  { nome: "espelho-guidi", origem: "espelho",
+    buscar: (slug, n) => buscarEspelho(GUIDI, slug, "ultimo", n) },
+  { nome: "espelho-heroku", origem: "espelho",
+    buscar: (slug, n) => buscarEspelho(ESPELHO, slug, "latest", n) },
 ];
+
+// Fallback por número exato: o endpoint da Caixa pode estar bloqueado ou
+// devolver o último concurso em vez do pedido. Nunca preencher uma lacuna
+// com essa resposta. Os espelhos continuam identificados como não oficiais.
+async function buscarConcurso(modalidade, n) {
+  const cfg = MODALIDADES[modalidade];
+  if (!cfg || !Number.isSafeInteger(n) || n < 1)
+    throw new Error("concurso solicitado inválido");
+  const erros = [];
+  for (const f of FONTES) {
+    try {
+      const r = converter(await f.buscar(cfg.slug, n), modalidade, f.origem);
+      if (r.concurso !== n) throw new Error(`respondeu concurso ${r.concurso}, esperava ${n}`);
+      return r;
+    } catch (e) { erros.push(`${f.nome}: ${e.message}`); }
+  }
+  throw new Error(erros.join("; "));
+}
 
 /* Devolve o concurso mais alto entre as fontes que responderam, com o nome de
    quem o trouxe — o log precisa dizer QUEM está à frente, senão a próxima vez
    que isto travar vai custar a mesma investigação de hoje. */
 async function buscarUltimoDeTodas(slug, modalidade) {
   const respostas = [];
-  for (const f of FONTES_ULTIMO) {
+  for (const f of FONTES) {
     try {
-      const r = converter(await f.buscar(slug), modalidade, f.nome);
+      const r = converter(await f.buscar(slug), modalidade, f.origem);
       respostas.push({ fonte: f.nome, r });
     } catch (e) {
       console.error(`  ${modalidade}/${f.nome}: ${e.message}`);
@@ -235,11 +259,12 @@ async function buscarUltimoDeTodas(slug, modalidade) {
 function carregar(modalidade) {
   const caminho = join(PASTA, `${modalidade}.json`);
   if (!existsSync(caminho)) return { modalidade, concursos: [] };
-  try {
-    return JSON.parse(readFileSync(caminho, "utf8"));
-  } catch {
-    return { modalidade, concursos: [] };
-  }
+  // Uma leitura inválida não equivale a base vazia. Nunca substituí-la
+  // silenciosamente por um único resultado novo.
+  const dados = JSON.parse(readFileSync(caminho, "utf8"));
+  if (dados.modalidade !== modalidade || !Array.isArray(dados.concursos))
+    throw new Error(`Acervo inválido: ${caminho}`);
+  return dados;
 }
 
 function gravar(modalidade, dados) {
@@ -261,7 +286,7 @@ function gravar(modalidade, dados) {
   if (existsSync(caminho)) {
     try {
       if (semCarimbo(JSON.parse(readFileSync(caminho, "utf8"))) === novo) return false;
-    } catch { /* arquivo ilegível: reescreve */ }
+    } catch { throw new Error(`Acervo ilegível: ${caminho}`); }
   }
   dados.atualizado = new Date().toISOString();
   writeFileSync(caminho, JSON.stringify(dados) + "\n", "utf8");
@@ -316,7 +341,13 @@ function avaliarAtraso(modalidade, concursos, agora) {
 /* As funções puras saem por aqui para poderem ser testadas sem rede. O resto do
    arquivo só roda quando ele é executado direto — importá-lo para testar o
    guarda de atraso não pode disparar oito buscas na Caixa. */
-export { intervaloTipico, atrasoEmDias, avaliarAtraso, converter, daFormaDoEspelho };
+// 1 = falha total/fatal: nada deve ser publicado. 2 = parcial: o workflow
+// valida e publica o que conseguiu antes de sinalizar o alerta.
+function statusDaAtualizacao(falhas, paradas, total) {
+  return falhas === total ? 1 : falhas || paradas ? 2 : 0;
+}
+export { intervaloTipico, atrasoEmDias, avaliarAtraso, converter, daFormaDoEspelho,
+  buscarConcurso, buscarUltimoDeTodas, statusDaAtualizacao };
 
 const EXECUTANDO_DIRETO =
   process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
@@ -374,7 +405,7 @@ for (const [modalidade, cfg] of Object.entries(MODALIDADES)) {
   for (let n = deOnde + 1, tentados = 0; tentados < SONDA_A_FRENTE; n++, tentados++) {
     let r;
     try {
-      r = converter(await buscar(cfg.slug, n), modalidade);
+      r = await buscarConcurso(modalidade, n);
     } catch (e) {
       /* Silencioso: perguntar por um concurso que ainda não foi sorteado é o
          caso NORMAL desta sonda, não um erro. Barulho aqui todo dia ensinaria
@@ -396,10 +427,11 @@ for (const [modalidade, cfg] of Object.entries(MODALIDADES)) {
   for (let n = ultimo.concurso - 1, feitos = 0; n >= 1 && feitos < TETO; n--) {
     if (conhecidos.has(n)) { if (!TUDO) break; else continue; }
     try {
-      const r = converter(await buscar(cfg.slug, n), modalidade);
+      const r = await buscarConcurso(modalidade, n);
       delete r.dataProximo; delete r.estimativaProximo;
       delete r.concursoProximo; delete r.acumulou;
       novos.push(r);
+      conhecidos.add(r.concurso);
       feitos++;
     } catch (e) {
       console.error(`${modalidade} #${n}: ${e.message}`);
@@ -476,10 +508,8 @@ for (const modalidade of Object.keys(MODALIDADES)) {
 if (paradas.length) {
   console.error(`\n${paradas.length} modalidade(s) sem concurso novo além do esperado: ` +
     paradas.map((p) => `${p.modalidade} (${p.atraso}d)`).join(", "));
-  console.error("A busca terminou sem erro, mas os dados não avançaram — é isso que " +
-    "este código existe para não deixar passar em silêncio.");
-  process.exit(2);
+  console.error("Atualização incompleta: manter alerta após validar e publicar os resultados válidos.");
 }
-if (falhas === Object.keys(MODALIDADES).length) process.exit(1);
+process.exitCode = statusDaAtualizacao(falhas, paradas.length, Object.keys(MODALIDADES).length);
 
 }   /* fim de EXECUTANDO_DIRETO */

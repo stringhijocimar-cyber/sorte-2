@@ -88,7 +88,9 @@ jobs:
         # medir o resultado (os dados avançaram?) em vez do percurso (a busca
         # terminou?). Roda sem rede: um teste que depende da Caixa estar de pé
         # mede a Caixa, não o código.
-        run: node ferramentas/testar-atualizador.mjs
+        run: |
+          node ferramentas/testar-atualizador.mjs
+          node --test ferramentas/testar-fontes-resultados.mjs
 
       - name: O XML do projeto Android é bem-formado
         # A v26 quebrou com tudo verde: um "--" dentro de comentário em

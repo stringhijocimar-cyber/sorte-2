@@ -53,6 +53,7 @@ jobs:
           node-version: "20"
 
       - name: Buscar resultados
+        id: buscar
         # --completar entra também na execução diária, com orçamento pequeno:
         # o histórico foi semeado sem rateio, e sem isto a tela diria
         # "ganhadores não informados" para sempre. Vinte por modalidade por dia
@@ -66,7 +67,16 @@ jobs:
             args="$args --completar --completar-teto=${{ inputs.completar_teto }}"
           fi
           echo "rodando com:$args"
-          node ferramentas/atualizar-resultados.mjs $args
+          # O código 2 indica dados válidos de parte das modalidades, mas
+          # com atraso/falha em outra. Preservar o avanço sem apagar o alerta.
+          if node ferramentas/atualizar-resultados.mjs $args; then
+            echo "parcial=false" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            echo "parcial=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Atualização parcial: os resultados válidos ainda serão conferidos."
+          fi
 
       - name: Repor concursos ausentes do histórico
         if: github.event_name == 'workflow_dispatch' || startsWith(github.event.schedule, '17 ')
@@ -94,3 +104,10 @@ jobs:
           # todo o resto certo.
           git commit -m "Resultados atualizados automaticamente"
           git push
+
+
+      - name: Sinalizar atualização parcial após publicar os dados válidos
+        if: steps.buscar.outputs.parcial == 'true'
+        run: |
+          echo "::error::Há modalidade(s) atrasada(s) ou indisponível(is). Os dados válidos não foram descartados."
+          exit 2

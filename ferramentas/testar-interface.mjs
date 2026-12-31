@@ -227,9 +227,27 @@ await cmd("Emulation.setDeviceMetricsOverride", {
   width: LARGURA, height: ALTURA, deviceScaleFactor: 2, mobile: true,
 });
 
-/* Histórico/rede do ciclo automático isolados: estes testes controlam os concursos.
-   A sincronização com livro público é exercitada no teste do controlador. */
+/* Histórico/rede isolados: a bateria controla os concursos, não a disponibilidade
+   da Caixa, dos espelhos nem do GitHub. O Chrome pode classificar um bloqueio
+   CORS de fetch como erro de JavaScript, mesmo quando o app trata a rejeição.
+   Simula a indisponibilidade externa antes de qualquer script do app, em cada
+   navegação; os arquivos da própria origem continuam passando pelo fetch real
+   (inclusive durante os testes de service worker/modo avião).
+   Não muda a implementação de produção, não desativa a busca automática e não
+   suprime exceções/console.error. Os testes de fontes/controlador exercitam
+   respostas e falhas explícitas com dados controlados. */
 await cmd('Page.addScriptToEvaluateOnNewDocument',{source:`
+ (()=>{
+  const fetchReal=window.fetch.bind(window);
+  window.fetch=(input,init)=>{
+   let url;
+   try{url=new URL(input instanceof Request?input.url:input,document.baseURI);}
+   catch{return fetchReal(input,init);}
+   if((url.protocol==='http:'||url.protocol==='https:')&&url.origin!==location.origin)
+    return Promise.reject(new TypeError('Rede externa isolada no teste'));
+   return fetchReal(input,init);
+  };
+ })();
  Object.defineProperty(window,'LL18Auto',{configurable:true,set(value){
   const mount=value.mount;value.mount=b=>mount({...b,loadHistory:async()=>0,fetchJson:async()=>{throw Error('Rede isolada no teste');}});
   Object.defineProperty(window,'LL18Auto',{value,writable:true,configurable:true});
@@ -298,6 +316,13 @@ for (const e of eventos) {
 }
 checar("sem erro de JavaScript no console", problemasJS.length === 0,
   problemasJS.join(" | ").slice(0, 300));
+checar("rede externa indisponível de forma determinística sem bloquear arquivos locais",
+  await js(`return (async()=>{
+    const local=await fetch(new URL('manifest.webmanifest',location.href),{cache:'no-store'});
+    const externo=new Request('https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil');
+    try{await fetch(externo);return false;}
+    catch(e){return local.ok&&e instanceof TypeError&&e.message==='Rede externa isolada no teste';}
+  })()`));
 checar("ausência de pesos.json não quebra o app",
   await js("return typeof MODALIDADES !== 'undefined' || document.body.innerText.length > 200"));
 /* As cinco rotas do mockup. Os nomes mudaram — o que NÃO pode mudar é o
